@@ -196,7 +196,7 @@ enum RequestText {
     Waiting,
     Operation(OperationKind),
     ConfirmLocally,
-    Delivered,
+    ProcessedLocally,
     Failed,
     Cancelled,
     Unavailable(RejectionReason),
@@ -463,8 +463,8 @@ fn request_summary(a: &App) -> (&'static str, u32) {
             pick("Follow the Windows prompt", "Следуйте подсказкам Windows"),
             WARN,
         ),
-        RequestText::Delivered => (
-            pick("Result sent to extension", "Ответ отправлен в расширение"),
+        RequestText::ProcessedLocally => (
+            pick("Key processed the request", "Ключ обработал запрос"),
             GOOD,
         ),
         RequestText::AwaitingSession => (pick("Waiting for session", "Ожидание сеанса"), WARN),
@@ -926,7 +926,7 @@ unsafe fn event(app: &mut App, event: UiEvent) {
             app.pending = Pending::None;
             if success {
                 app.key_text = KeyText::Success;
-                app.request_text = RequestText::Delivered;
+                app.request_text = RequestText::ProcessedLocally;
             } else if key_missing {
                 app.key_text = KeyText::Missing;
                 app.request_text = RequestText::Failed;

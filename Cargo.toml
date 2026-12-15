@@ -1,6 +1,6 @@
 [package]
 name = "yubirelay-host"
-version = "0.1.9-rc.2"
+version = "0.1.9"
 edition = "2021"
 authors = ["CyberSeller"]
 license = "Apache-2.0"

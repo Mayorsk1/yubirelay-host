@@ -238,6 +238,13 @@ pub fn parse_request(payload: &WebAuthnRequestPayload, create: bool) -> Result<R
                 "credProps" if create => {
                     cred_props = input.as_bool() == Some(true);
                 }
+                // The host does not negotiate credProtect. An enforced policy
+                // must fail before Windows creates a credential on any API.
+                "enforceCredentialProtectionPolicy" if create => match input.as_bool() {
+                    Some(false) => {}
+                    Some(true) => return Err(ErrorCode::UnsupportedPlatform),
+                    None => return Err(ErrorCode::ProtocolError),
+                },
                 // WebAuthn extensions are optional. An unsupported extension is
                 // left unprocessed and receives no client or authenticator output.
                 _ => {}
@@ -448,7 +455,7 @@ fn credentials(ids: &[Vec<u8>]) -> Vec<WEBAUTHN_CREDENTIAL> {
         .collect()
 }
 
-// API 2 has no preferred-resident option and does not report credProps.
+// API 1 and 2 have no preferred-resident option and do not report credProps.
 // Both are optional: allow a server-side credential and omit extension output
 // when Windows cannot report the resident-key property.
 fn creation_compatibility(
@@ -465,10 +472,11 @@ fn creation_compatibility(
 
 pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, ErrorCode> {
     let api_version = unsafe { WebAuthNGetApiVersionNumber() };
-    if api_version < 2 {
+    if api_version == 0 {
         return Err(ErrorCode::UnsupportedPlatform);
     }
-    // API 2 returns assertion v1. API 7 returns v5; API 9 adds native JSON.
+    // API 1 and 2 support the same baseline options and cancellation.
+    // The only addition in API 2 is credProtect, which is not requested.
     let client_json = client_data_json(&request)?;
     let client = WEBAUTHN_CLIENT_DATA {
         dwVersion: 1,
@@ -689,9 +697,13 @@ unsafe fn get_result(a: *const WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Valu
         6.. => {}
         _ => return Err(ErrorCode::UnsupportedPlatform),
     }
-    let a = &*a;
-    // Read the v6 tail only when Windows reports the matching structure version.
-    let extended = &*(a as *const WEBAUTHN_ASSERTION as *const AssertionV6);
+    // Cast the original pointer before borrowing either the full object
+    // or its prefix. Never widen a reference to the shorter v5 subobject.
+    let extended = &*a.cast::<AssertionV6>();
+    let a = &extended.base;
+    if a.dwUsedTransport & WEBAUTHN_CTAP_TRANSPORT_INTERNAL != 0 {
+        return Err(ErrorCode::UnsupportedPlatform);
+    }
     let native_client = copy_native(extended.pb_client_data_json, extended.cb_client_data_json)
         .map_err(|code| {
             #[cfg(test)]
@@ -715,12 +727,39 @@ unsafe fn get_result(a: *const WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Valu
         eprintln!("get response: Windows JSON unavailable");
         code
     })?;
-    let native: Value = serde_json::from_slice(&raw).map_err(|_| {
+    let mut native: Value = serde_json::from_slice(&raw).map_err(|_| {
         #[cfg(test)]
         eprintln!("get response: Windows JSON invalid");
         ErrorCode::ProtocolError
     })?;
+    // With no JSON attachment, require independent evidence of an
+    // external transport. Do not invent a value or accept a conflicting one.
+    match native.get("authenticatorAttachment") {
+        Some(Value::String(s)) if s == "cross-platform" => {}
+        None | Some(Value::Null) if external_transport(a.dwUsedTransport) => {
+            native
+                .as_object_mut()
+                .ok_or(ErrorCode::ProtocolError)?
+                .remove("authenticatorAttachment");
+        }
+        _ => return Err(ErrorCode::ProtocolError),
+    }
     let response = native.get("response").ok_or(ErrorCode::ProtocolError)?;
+    let handle_ok = match a.cbUserId {
+        // Windows may encode zero bytes as an omitted field, null, or
+        // an empty string. Keep the native JSON representation intact.
+        0 => match response.get("userHandle") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.is_empty(),
+            _ => false,
+        },
+        1..=64 => {
+            let bytes = copy_native(a.pbUserId, a.cbUserId)?;
+            response.get("userHandle").and_then(Value::as_str)
+                == Some(encode_base64url(&bytes).as_str())
+        }
+        _ => false,
+    };
     let checks = [
         (
             "rawId",
@@ -733,13 +772,6 @@ unsafe fn get_result(a: *const WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Valu
         (
             "type",
             native.get("type").and_then(Value::as_str) == Some("public-key"),
-        ),
-        (
-            "attachment",
-            native
-                .get("authenticatorAttachment")
-                .and_then(Value::as_str)
-                == Some("cross-platform"),
         ),
         (
             "extensions",
@@ -762,13 +794,7 @@ unsafe fn get_result(a: *const WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Valu
             response.get("signature").and_then(Value::as_str)
                 == Some(encode_base64url(&signature).as_str()),
         ),
-        // Windows may serialize an absent user handle differently from cbUserId=0.
-        (
-            "userHandle",
-            response.get("userHandle").is_some_and(|v| {
-                v.is_null() || v.as_str().is_some_and(|s| decode_base64url(s, 64).is_ok())
-            }),
-        ),
+        ("userHandle", handle_ok),
     ];
     if checks.iter().any(|(_, valid)| !valid) {
         #[cfg(test)]
@@ -820,13 +846,17 @@ unsafe fn get_result_base(
 // Chromium accepts an omitted attachment but rejects explicit JSON null.
 // Older Windows APIs may not report a transport. Never guess it.
 fn set_known_attachment(result: &mut Value, used_transport: Option<u32>) {
+    if used_transport.is_some_and(external_transport) {
+        result["authenticatorAttachment"] = json!("cross-platform");
+    }
+}
+
+fn external_transport(bits: u32) -> bool {
     let external_transports = WEBAUTHN_CTAP_TRANSPORT_USB
         | WEBAUTHN_CTAP_TRANSPORT_NFC
         | WEBAUTHN_CTAP_TRANSPORT_BLE
         | WEBAUTHN_CTAP_TRANSPORT_HYBRID;
-    if used_transport.is_some_and(|bits| bits & external_transports != 0) {
-        result["authenticatorAttachment"] = json!("cross-platform");
-    }
+    bits & external_transports != 0 && bits & WEBAUTHN_CTAP_TRANSPORT_INTERNAL == 0
 }
 
 fn transport_names(bits: u32) -> Vec<&'static str> {
@@ -929,6 +959,44 @@ fn public_key_der(auth: &[u8]) -> Result<Vec<u8>, ErrorCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn make_options_follow_windows_capabilities() {
+        // All releases can use make options v2. The preferred-resident flag
+        // and resident-key result are both available starting with API 3.
+        for api in 1..=9 {
+            assert_eq!(creation_compatibility(api, false, false), (2, false, false));
+        }
+        for api in [1, 2] {
+            for (prefer, props) in [(true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    creation_compatibility(api, prefer, props),
+                    (2, false, false)
+                );
+            }
+        }
+        for api in 3..=9 {
+            assert_eq!(creation_compatibility(api, true, false), (4, true, false));
+            assert_eq!(creation_compatibility(api, false, true), (4, false, true));
+            assert_eq!(creation_compatibility(api, true, true), (4, true, true));
+        }
+    }
+
+    #[test]
+    fn required_credential_protection_is_never_silently_ignored() {
+        let mut body = json!({"challenge":encode_base64url(&[7;32]),
+            "rp":{"id":"localhost","name":"RP"},
+            "user":{"id":encode_base64url(&[1;16]),"name":"user","displayName":"User"},
+            "pubKeyCredParams":[{"type":"public-key","alg":-7}],
+            "extensions":{"credentialProtectionPolicy":"userVerificationRequired",
+                "enforceCredentialProtectionPolicy":true}});
+        assert!(matches!(
+            parse_request(&payload(body.clone()), true),
+            Err(ErrorCode::UnsupportedPlatform)
+        ));
+        body["extensions"]["enforceCredentialProtectionPolicy"] = json!(false);
+        assert!(parse_request(&payload(body), true).is_ok());
+    }
 
     #[test]
     fn api2_creation_ignores_only_optional_capabilities() {
@@ -1043,6 +1111,41 @@ mod tests {
         assert!(matches!(parse(&v1), Err(ErrorCode::ProtocolError)));
         v1.dw_version = 0;
         assert!(matches!(parse(&v1), Err(ErrorCode::UnsupportedPlatform)));
+    }
+
+    #[test]
+    fn api1_to_8_use_only_the_reported_assertion_fields() {
+        let mut id = [1u8; 16];
+        let mut auth = [2u8; 37];
+        let mut signature = [3u8; 70];
+        let mut native = assertion_fixture(&mut id, &mut auth, &mut signature);
+        // API 1–2: v1, 3: v2, 4–5: v3, 6: v4, 7–8: v5.
+        for version in [1, 2, 3, 4, 5] {
+            native.dwVersion = version;
+            for bits in [
+                0,
+                WEBAUTHN_CTAP_TRANSPORT_USB,
+                WEBAUTHN_CTAP_TRANSPORT_INTERNAL,
+            ] {
+                native.dwUsedTransport = bits;
+                let output = unsafe { get_result(&native, b"client-data") };
+                if version >= 4 && bits == WEBAUTHN_CTAP_TRANSPORT_INTERNAL {
+                    assert!(matches!(output, Err(ErrorCode::UnsupportedPlatform)));
+                    continue;
+                }
+                let output = output.expect("supported assertion");
+                if version >= 4 && bits == WEBAUTHN_CTAP_TRANSPORT_USB {
+                    assert!(
+                        output
+                            .get("authenticatorAttachment")
+                            .and_then(Value::as_str)
+                            == Some("cross-platform")
+                    );
+                } else {
+                    assert!(output.get("authenticatorAttachment").is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1161,7 +1264,7 @@ mod tests {
             unsafe { create_result(raw, b"client-data", false) }.expect("unknown transport");
         assert!(result.get("authenticatorAttachment").is_none());
 
-        let v4 = AttestationV4Test {
+        let mut v4 = AttestationV4Test {
             prefix: AttestationPrefix {
                 dw_version: 4,
                 ..v3.prefix
@@ -1175,6 +1278,21 @@ mod tests {
         let result =
             unsafe { create_result(raw, b"client-data", true) }.expect("v4 resident key extension");
         assert_eq!(result["clientExtensionResults"]["credProps"]["rk"], true);
+        // Versions 4–8 share this prefix. No test reads a later version's tail.
+        for version in 4..=8 {
+            v4.prefix.dw_version = version;
+            v4.used_transport = 0;
+            v4.b_resident_key = 0;
+            let ptr = std::ptr::addr_of!(v4).cast();
+            let result = unsafe { create_result(ptr, b"client-data", true) }.expect("registration");
+            assert!(result.get("authenticatorAttachment").is_none());
+            assert_eq!(result["clientExtensionResults"]["credProps"]["rk"], false);
+            v4.used_transport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL;
+            assert!(matches!(
+                unsafe { create_result(std::ptr::addr_of!(v4).cast(), b"client-data", false) },
+                Err(ErrorCode::UnsupportedPlatform)
+            ));
+        }
     }
 
     #[test]
@@ -1265,12 +1383,79 @@ mod tests {
             pb_authentication_response_json: raw.as_mut_ptr(),
         };
         native.base.dwVersion = 6;
-        let result = unsafe { get_result(&native.base, &client) }.expect("v6 assertion");
+        let result = unsafe { get_result(std::ptr::addr_of!(native).cast(), &client) }
+            .expect("v6 assertion");
         assert!(result == expected);
         assert!(matches!(
-            unsafe { get_result(&native.base, b"different-client-data") },
+            unsafe { get_result(std::ptr::addr_of!(native).cast(), b"different-client-data") },
             Err(ErrorCode::ProtocolError)
         ));
+    }
+
+    #[test]
+    fn api9_native_json_matches_transport_and_user_handle() {
+        let mut id = [1u8; 16];
+        let mut auth = [2u8; 37];
+        let mut signature = [3u8; 70];
+        let mut client = b"client-data".to_vec();
+        let mut body = json!({"id":encode_base64url(&id),"rawId":encode_base64url(&id),
+            "type":"public-key","authenticatorAttachment":"cross-platform",
+            "clientExtensionResults":{},"response":{"clientDataJSON":encode_base64url(&client),
+            "authenticatorData":encode_base64url(&auth),"signature":encode_base64url(&signature)}});
+        let mut base = assertion_fixture(&mut id, &mut auth, &mut signature);
+        base.dwVersion = 6;
+        let mut check = |base: WEBAUTHN_ASSERTION, body: &Value| {
+            let mut raw = serde_json::to_vec(body).unwrap();
+            let native = AssertionV6 {
+                base,
+                cb_client_data_json: client.len() as u32,
+                pb_client_data_json: client.as_mut_ptr(),
+                cb_authentication_response_json: raw.len() as u32,
+                pb_authentication_response_json: raw.as_mut_ptr(),
+            };
+            unsafe { get_result(std::ptr::addr_of!(native).cast(), &client) }
+        };
+        assert!(check(base, &body).is_ok());
+        body["response"]["userHandle"] = json!("");
+        assert!(check(base, &body).is_ok());
+        body["response"]["userHandle"] = json!("AA");
+        assert!(check(base, &body).is_err());
+        body["response"]["userHandle"] = Value::Null;
+        base.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL | WEBAUTHN_CTAP_TRANSPORT_USB;
+        assert!(matches!(
+            check(base, &body),
+            Err(ErrorCode::UnsupportedPlatform)
+        ));
+        base.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL;
+        assert!(matches!(
+            check(base, &body),
+            Err(ErrorCode::UnsupportedPlatform)
+        ));
+        base.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_USB;
+        body["authenticatorAttachment"] = json!("platform");
+        assert!(check(base, &body).is_err());
+        body["authenticatorAttachment"] = Value::Null;
+        let output = check(base, &body).expect("known external transport");
+        assert!(output.get("authenticatorAttachment").is_none());
+        body.as_object_mut()
+            .unwrap()
+            .remove("authenticatorAttachment");
+        assert!(check(base, &body).is_ok());
+        base.dwUsedTransport = 0;
+        assert!(check(base, &body).is_err());
+        base.dwUsedTransport = WEBAUTHN_CTAP_TRANSPORT_USB;
+        body["authenticatorAttachment"] = json!("cross-platform");
+        let mut user = [4u8; 32];
+        base.cbUserId = user.len() as u32;
+        assert!(check(base, &body).is_err());
+        base.pbUserId = user.as_mut_ptr();
+        assert!(check(base, &body).is_err());
+        body["response"]["userHandle"] = json!(encode_base64url(&[5u8; 32]));
+        assert!(check(base, &body).is_err());
+        body["response"]["userHandle"] = json!(encode_base64url(&user));
+        assert!(check(base, &body).is_ok());
+        base.cbUserId = 65;
+        assert!(check(base, &body).is_err());
     }
 
     #[test]
