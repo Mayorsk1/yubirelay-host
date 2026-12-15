@@ -1,12 +1,12 @@
 # YubiRelay Host
 
-[Русский](README.ru.md) · Windows 10 x64 · Rust · 0.1.9-rc.1
+[Русский](README.ru.md) · Windows 10 x64 · Rust · 0.1.9-rc.2
 
 YubiRelay Host runs on the Windows computer that holds the physical YubiKey. The owner can see a registration or sign-in request, decline it or approve it in the host, and complete any Windows security prompts locally.
 
-**[Windows 10 x64 pre-release](https://github.com/Mayorsk1/yubirelay-host/releases/tag/v0.1.9-rc.1)** · A sign-in failure has been reported with this build. The extension can display `Chromium rejected the result`. The 41 automated host tests did not cover end-to-end sign-in through Chromium with Windows WebAuthn API 2.
+**Windows 10 x64 pre-release.** In 0.1.9-rc.1 the extension could display `Chromium rejected the result` at sign-in. The host now omits the optional `authenticatorAttachment` field when Windows does not report a transport. Registration and sign-in with a physical key on Windows WebAuthn API 2 still need verification.
 
-Choose the installer or extract the portable ZIP and run `YubiRelayHost.exe`. Both builds are unsigned.
+Close the previous host. Run the installer or extract the portable ZIP into a separate folder and run `YubiRelayHost.exe` under the same Windows account. Both builds are unsigned.
 
 ![Orbit in English, waiting for the extension at a demonstration address](docs/host.png)
 

@@ -649,23 +649,20 @@ unsafe fn create_result(
     if transport & WEBAUTHN_CTAP_TRANSPORT_INTERNAL != 0 {
         return Err(ErrorCode::UnsupportedPlatform);
     }
-    let external_transports = WEBAUTHN_CTAP_TRANSPORT_USB
-        | WEBAUTHN_CTAP_TRANSPORT_NFC
-        | WEBAUTHN_CTAP_TRANSPORT_BLE
-        | WEBAUTHN_CTAP_TRANSPORT_HYBRID;
-    let attachment = (transport & external_transports != 0).then_some("cross-platform");
     let id = copy_native(base.pb_credential_id, base.cb_credential_id)?;
     let auth = copy_native(base.pb_authenticator_data, base.cb_authenticator_data)?;
     let object = copy_native(base.pb_attestation_object, base.cb_attestation_object)?;
     let pub_key = public_key_der(&auth)?;
     let id = encode_base64url(&id);
-    Ok(json!({ "id": id, "rawId": id, "type": "public-key",
-        "authenticatorAttachment": attachment, "clientExtensionResults": extension_results,
+    let mut result = json!({ "id": id, "rawId": id, "type": "public-key",
+        "clientExtensionResults": extension_results,
         "response": { "clientDataJSON": encode_base64url(client),
             "authenticatorData": encode_base64url(&auth),
             "attestationObject": encode_base64url(&object),
             "publicKey": encode_base64url(&pub_key), "publicKeyAlgorithm": -7,
-            "transports": transport_names(transport) } }))
+            "transports": transport_names(transport) } });
+    set_known_attachment(&mut result, Some(transport));
+    Ok(result)
 }
 
 unsafe fn get_result(a: *const WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Value, ErrorCode> {
@@ -811,11 +808,18 @@ unsafe fn get_result_base(
         Value::String(encode_base64url(&copy_native(a.pb_user_id, a.cb_user_id)?))
     };
     let mut result = json!({ "id": id, "rawId": id, "type": "public-key",
-        "authenticatorAttachment": null, "clientExtensionResults": {},
+        "clientExtensionResults": {},
         "response": { "clientDataJSON": encode_base64url(client),
             "authenticatorData": encode_base64url(&auth),
             "signature": encode_base64url(&signature),
             "userHandle": user_handle } });
+    set_known_attachment(&mut result, used_transport);
+    Ok(result)
+}
+
+// Chromium accepts an omitted attachment but rejects explicit JSON null.
+// Older Windows APIs may not report a transport. Never guess it.
+fn set_known_attachment(result: &mut Value, used_transport: Option<u32>) {
     let external_transports = WEBAUTHN_CTAP_TRANSPORT_USB
         | WEBAUTHN_CTAP_TRANSPORT_NFC
         | WEBAUTHN_CTAP_TRANSPORT_BLE
@@ -823,7 +827,6 @@ unsafe fn get_result_base(
     if used_transport.is_some_and(|bits| bits & external_transports != 0) {
         result["authenticatorAttachment"] = json!("cross-platform");
     }
-    Ok(result)
 }
 
 fn transport_names(bits: u32) -> Vec<&'static str> {
@@ -995,7 +998,7 @@ mod tests {
         assert_eq!(result["id"], encode_base64url(&id));
         assert_eq!(result["rawId"], result["id"]);
         assert_eq!(result["type"], "public-key");
-        assert!(result["authenticatorAttachment"].is_null());
+        assert!(result.get("authenticatorAttachment").is_none());
         assert_eq!(result["clientExtensionResults"], json!({}));
         assert_eq!(
             result["response"]["clientDataJSON"],
@@ -1156,7 +1159,7 @@ mod tests {
         v3.used_transport = 0;
         let result =
             unsafe { create_result(raw, b"client-data", false) }.expect("unknown transport");
-        assert!(result["authenticatorAttachment"].is_null());
+        assert!(result.get("authenticatorAttachment").is_none());
 
         let v4 = AttestationV4Test {
             prefix: AttestationPrefix {
@@ -1238,7 +1241,7 @@ mod tests {
         assertion.dwUsedTransport = 0;
         let result = unsafe { get_result(&assertion, b"client-data") }
             .expect("unknown transport does not imply attachment");
-        assert!(result["authenticatorAttachment"].is_null());
+        assert!(result.get("authenticatorAttachment").is_none());
     }
 
     #[test]
