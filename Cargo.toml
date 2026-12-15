@@ -1,0 +1,29 @@
+[package]
+name = "yubirelay-host"
+version = "0.1.8"
+edition = "2021"
+authors = ["CyberSeller"]
+license = "Apache-2.0"
+repository = "https://github.com/Mayorsk1/yubirelay-host"
+publish = false
+description = "Windows host for owner-approved YubiKey Relay requests"
+
+[workspace]
+members = ["crates/protocol"]
+resolver = "2"
+
+[dependencies]
+futures-util = "0.3"
+native-tls = "0.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+psl = "2.1"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-native-tls = "0.3"
+tokio-tungstenite = "0.30"
+url = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Networking_WindowsWebServices", "Win32_Security_Cryptography"] }
+yubirelay-protocol = { path = "crates/protocol" }

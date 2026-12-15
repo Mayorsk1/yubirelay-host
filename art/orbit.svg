@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="346" height="149" viewBox="0 0 346 149" fill="none">
+  <defs>
+    <radialGradient id="aura">
+      <stop stop-color="#9992ff" stop-opacity=".69"/>
+      <stop offset="1" stop-color="#746aff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".84" y2=".9">
+      <stop stop-color="#d8d7ef"/>
+      <stop offset=".4" stop-color="#797986"/>
+      <stop offset="1" stop-color="#444355"/>
+    </linearGradient>
+    <linearGradient id="side" x2="1" y2=".15">
+      <stop stop-color="#17171a"/>
+      <stop offset=".84" stop-color="#101018"/>
+      <stop offset="1" stop-color="#48475a"/>
+    </linearGradient>
+    <linearGradient id="black" x2=".85" y2=".79">
+      <stop stop-color="#595966"/>
+      <stop offset=".22" stop-color="#383942"/>
+      <stop offset=".78" stop-color="#22222c"/>
+      <stop offset="1" stop-color="#313240"/>
+    </linearGradient>
+    <linearGradient id="usb" x2="1" y2=".25">
+      <stop stop-color="#a8a1a0"/>
+      <stop offset=".22" stop-color="#f8efdb"/>
+      <stop offset=".6" stop-color="#c9bcaf"/>
+      <stop offset=".9" stop-color="#feefda"/>
+      <stop offset="1" stop-color="#948476"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".8" y2="1">
+      <stop stop-color="#b5742c"/>
+      <stop offset=".3" stop-color="#f8cd72"/>
+      <stop offset=".51" stop-color="#ffedb2"/>
+      <stop offset=".67" stop-color="#e0a640"/>
+      <stop offset="1" stop-color="#f6d486"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="173" cy="76" rx="142" ry="82" fill="url(#aura)" opacity=".65"/>
+  <g transform="rotate(-13 173 75)" stroke="#a6a4ff">
+    <ellipse cx="173" cy="75" rx="75" ry="30" opacity="0.46" stroke-width=".8"/>
+    <ellipse cx="173" cy="75" rx="103" ry="40" opacity="0.355" stroke-width=".8"/>
+    <ellipse cx="173" cy="75" rx="131" ry="50" opacity="0.25" stroke-width=".8"/>
+    <ellipse cx="173" cy="75" rx="159" ry="60" opacity="0.145" stroke-width=".8"/>
+    <path d="M72 82a103 40 0 0 0 71 31" opacity=".85"/>
+    <circle cx="71" cy="82" r="2.3" fill="white"/>
+    <circle cx="276" cy="72" r="2" fill="#b2adff"/>
+    <circle cx="211" cy="26.9" r="1.5" fill="#d8d9ff"/>
+  </g>
+  <g transform="translate(173 74) rotate(36) scale(1.04)">
+    <path d="M-13-25V-59H13V-25Z" fill="#6f5a3a" stroke="#b3965b"/>
+    <rect x="-13" y="-63" width="26" height="36" rx="1.2" fill="url(#usb)"/>
+    <path d="M-12-62h24M12-61v31" fill="none" stroke="#fff7da" stroke-width=".7"/>
+    <path d="M-9-54h6v6h-6zm12 0h6v6H3z" fill="#383337" stroke="#d8c59e" stroke-width=".7"/>
+    <path d="M-9-54h6m6 0h6" stroke="#211e21" stroke-width="1.7"/>
+    <rect x="-21" y="-35" width="45" height="96" rx="11" fill="url(#side)" stroke="#16171e" stroke-width="1"/>
+    <rect x="-23.5" y="-38" width="45" height="96" rx="10" fill="url(#black)" stroke="url(#rim)" stroke-width="1.2"/>
+    <path d="M-20-27q0-8 8-8H12" stroke="#cacafb" opacity=".26" stroke-width=".9" fill="none"/>
+    <circle cx="-1" cy="-7" r="15.4" fill="#17171e" stroke="#777788" stroke-width=".55"/>
+    <circle cx="-1" cy="-7" r="13.5" fill="url(#gold)" stroke="#fdde89" stroke-width=".7"/>
+    <circle cx="-1" cy="-7" r="10.1" fill="none" stroke="#71501f" opacity=".48" stroke-width=".6"/>
+    <path d="m-6-12 5 6 5-6m-5 6v5" stroke="#73501e" stroke-width="2.8" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="-1" cy="43" r="6.7" stroke="#777686" stroke-width="1" fill="#141422"/>
+    <circle cx="-1" cy="43" r="4.7" fill="#363665"/>
+    <path d="M-18 17h34" stroke="#11101f" stroke-width=".8"/>
+    <path d="M-18 18h34" stroke="#fff" opacity=".09"/>
+  </g>
+</svg>
