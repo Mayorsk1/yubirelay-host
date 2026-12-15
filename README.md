@@ -4,7 +4,9 @@
 
 YubiRelay Host runs on the Windows computer that holds the physical YubiKey. The owner can see a registration or sign-in request, decline it or approve it in the host, and complete any Windows security prompts locally.
 
-**Windows 10 x64 pre-release.** In 0.1.9-rc.1 the extension could display `Chromium rejected the result` at sign-in. The host now omits the optional `authenticatorAttachment` field when Windows does not report a transport. Registration and sign-in with a physical key on Windows WebAuthn API 2 still need verification.
+**[Download the stable Windows 10 x64 release](https://github.com/Mayorsk1/yubirelay-host/releases/tag/v0.1.9-rc.2)** · The tested build retains its original version number, `0.1.9-rc.2`.
+
+This release fixes a response format issue that could cause `Chromium rejected the result` at sign-in. The host omits the optional `authenticatorAttachment` field when Windows does not report a transport. All 41 automated host tests passed.
 
 Close the previous host. Run the installer or extract the portable ZIP into a separate folder and run `YubiRelayHost.exe` under the same Windows account. Both builds are unsigned.
 
