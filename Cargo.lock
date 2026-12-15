@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "yubirelay-host"
-version = "0.1.8"
+version = "0.1.9-rc.1"
 dependencies = [
  "futures-util",
  "native-tls",

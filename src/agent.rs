@@ -1,5 +1,5 @@
 //! Local Windows WebAuthn execution. Only the host calls this, after owner consent.
-use std::{ptr::null_mut, slice};
+use std::{ffi::c_void, ptr::null_mut, slice};
 
 use crate::RejectionReason;
 use serde::Serialize;
@@ -21,6 +21,40 @@ use yubirelay_protocol::{
 };
 
 const MAX_NATIVE_BYTES: usize = 128 * 1024;
+
+// Microsoft webauthn.h specifies assertion v1 for API 1 and 2. The
+// windows-sys type includes the longer v5 tail, which must not be referenced
+// when Windows allocated an earlier version.
+#[repr(C)]
+struct AssertionV1 {
+    dw_version: u32,
+    cb_authenticator_data: u32,
+    pb_authenticator_data: *mut u8,
+    cb_signature: u32,
+    pb_signature: *mut u8,
+    credential: WEBAUTHN_CREDENTIAL,
+    cb_user_id: u32,
+    pb_user_id: *mut u8,
+}
+
+// API 1 and 2 return attestation v3. Its transport is available, while
+// bResidentKey is only present in v4 and later.
+#[repr(C)]
+struct AttestationPrefix {
+    dw_version: u32,
+    pwsz_format_type: *const u16,
+    cb_authenticator_data: u32,
+    pb_authenticator_data: *mut u8,
+    cb_attestation: u32,
+    pb_attestation: *mut u8,
+    dw_attestation_decode_type: u32,
+    pv_attestation_decode: *mut c_void,
+    cb_attestation_object: u32,
+    pb_attestation_object: *mut u8,
+    cb_credential_id: u32,
+    pb_credential_id: *mut u8,
+    extensions: WEBAUTHN_EXTENSIONS,
+}
 
 // windows-sys 0.61 stops at assertion v5. Windows WebAuthn API 9 adds these
 // four fields in v6, after the complete v5 structure.
@@ -414,25 +448,27 @@ fn credentials(ids: &[Vec<u8>]) -> Vec<WEBAUTHN_CREDENTIAL> {
         .collect()
 }
 
+// API 2 has no preferred-resident option and does not report credProps.
+// Both are optional: allow a server-side credential and omit extension output
+// when Windows cannot report the resident-key property.
+fn creation_compatibility(
+    api_version: u32,
+    prefer_resident: bool,
+    cred_props: bool,
+) -> (u32, bool, bool) {
+    if api_version >= 3 && (prefer_resident || cred_props) {
+        (4, prefer_resident, cred_props)
+    } else {
+        (2, false, false)
+    }
+}
+
 pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, ErrorCode> {
     let api_version = unsafe { WebAuthNGetApiVersionNumber() };
     if api_version < 2 {
         return Err(ErrorCode::UnsupportedPlatform);
     }
-    // API 7 returns assertion v5; API 9 adds native response JSON in v6.
-    if matches!(&request.operation, Operation::Get { .. }) && api_version < 7 {
-        return Err(ErrorCode::UnsupportedPlatform);
-    }
-    if let Operation::Create {
-        prefer_resident,
-        cred_props,
-        ..
-    } = &request.operation
-    {
-        if (*prefer_resident || *cred_props) && api_version < 3 {
-            return Err(ErrorCode::UnsupportedPlatform);
-        }
-    }
+    // API 2 returns assertion v1. API 7 returns v5; API 9 adds native JSON.
     let client_json = client_data_json(&request)?;
     let client = WEBAUTHN_CLIENT_DATA {
         dwVersion: 1,
@@ -453,6 +489,8 @@ pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, 
             attestation_preference,
             exclude,
         } => {
+            let (options_version, native_prefer_resident, report_cred_props) =
+                creation_compatibility(api_version, prefer_resident, cred_props);
             let rp_name = wide(&rp_name);
             let user_name = wide(&user_name);
             let display_name = wide(&display_name);
@@ -481,7 +519,7 @@ pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, 
             };
             let mut excluded = credentials(&exclude);
             let mut options = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
-                dwVersion: if prefer_resident || cred_props { 4 } else { 2 },
+                dwVersion: options_version,
                 dwTimeoutMilliseconds: request.timeout_ms,
                 CredentialList: WEBAUTHN_CREDENTIALS {
                     cCredentials: excluded.len() as u32,
@@ -493,7 +531,7 @@ pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, 
                 },
                 dwAuthenticatorAttachment: WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
                 bRequireResidentKey: i32::from(resident),
-                bPreferResidentKey: i32::from(prefer_resident),
+                bPreferResidentKey: i32::from(native_prefer_resident),
                 dwUserVerificationRequirement: request.uv,
                 dwAttestationConveyancePreference: attestation_preference,
                 pCancellationId: &cancel_id as *const GUID as *mut GUID,
@@ -516,7 +554,7 @@ pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, 
             } else if attestation.is_null() {
                 Err(ErrorCode::ProtocolError)
             } else {
-                unsafe { create_result(&*attestation, &client_json, cred_props) }
+                unsafe { create_result(attestation, &client_json, report_cred_props) }
             };
             if !attestation.is_null() {
                 unsafe {
@@ -558,7 +596,7 @@ pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, 
             } else if assertion.is_null() {
                 Err(ErrorCode::ProtocolError)
             } else {
-                unsafe { get_result(&*assertion, &client_json) }
+                unsafe { get_result(assertion, &client_json) }
             };
             if !assertion.is_null() {
                 unsafe {
@@ -572,39 +610,89 @@ pub fn execute(request: Request, hwnd: isize, cancel_id: GUID) -> Result<Value, 
 }
 
 unsafe fn create_result(
-    a: &WEBAUTHN_CREDENTIAL_ATTESTATION,
+    a: *const WEBAUTHN_CREDENTIAL_ATTESTATION,
     client: &[u8],
     cred_props: bool,
 ) -> Result<Value, ErrorCode> {
+    if a.is_null() {
+        return Err(ErrorCode::ProtocolError);
+    }
+    let version = a.cast::<u32>().read();
+    if version < 3 {
+        return Err(ErrorCode::UnsupportedPlatform);
+    }
+    let base = &*a.cast::<AttestationPrefix>();
+    let transport = a
+        .cast::<u8>()
+        .add(std::mem::offset_of!(
+            WEBAUTHN_CREDENTIAL_ATTESTATION,
+            dwUsedTransport
+        ))
+        .cast::<u32>()
+        .read();
     let extension_results = if cred_props {
-        if a.dwVersion < 4 {
+        if version < 4 {
             return Err(ErrorCode::UnsupportedPlatform);
         }
-        json!({"credProps":{"rk":a.bResidentKey != 0}})
+        let resident = a
+            .cast::<u8>()
+            .add(std::mem::offset_of!(
+                WEBAUTHN_CREDENTIAL_ATTESTATION,
+                bResidentKey
+            ))
+            .cast::<i32>()
+            .read();
+        json!({"credProps":{"rk":resident != 0}})
     } else {
         json!({})
     };
-    let id = copy_native(a.pbCredentialId, a.cbCredentialId)?;
-    let auth = copy_native(a.pbAuthenticatorData, a.cbAuthenticatorData)?;
-    let object = copy_native(a.pbAttestationObject, a.cbAttestationObject)?;
+    if transport & WEBAUTHN_CTAP_TRANSPORT_INTERNAL != 0 {
+        return Err(ErrorCode::UnsupportedPlatform);
+    }
+    let external_transports = WEBAUTHN_CTAP_TRANSPORT_USB
+        | WEBAUTHN_CTAP_TRANSPORT_NFC
+        | WEBAUTHN_CTAP_TRANSPORT_BLE
+        | WEBAUTHN_CTAP_TRANSPORT_HYBRID;
+    let attachment = (transport & external_transports != 0).then_some("cross-platform");
+    let id = copy_native(base.pb_credential_id, base.cb_credential_id)?;
+    let auth = copy_native(base.pb_authenticator_data, base.cb_authenticator_data)?;
+    let object = copy_native(base.pb_attestation_object, base.cb_attestation_object)?;
     let pub_key = public_key_der(&auth)?;
     let id = encode_base64url(&id);
     Ok(json!({ "id": id, "rawId": id, "type": "public-key",
-        "authenticatorAttachment": "cross-platform", "clientExtensionResults": extension_results,
+        "authenticatorAttachment": attachment, "clientExtensionResults": extension_results,
         "response": { "clientDataJSON": encode_base64url(client),
             "authenticatorData": encode_base64url(&auth),
             "attestationObject": encode_base64url(&object),
             "publicKey": encode_base64url(&pub_key), "publicKeyAlgorithm": -7,
-            "transports": transport_names(a.dwUsedTransport) } }))
+            "transports": transport_names(transport) } }))
 }
 
-unsafe fn get_result(a: &WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Value, ErrorCode> {
-    if a.dwVersion < 5 {
-        return Err(ErrorCode::UnsupportedPlatform);
+unsafe fn get_result(a: *const WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Value, ErrorCode> {
+    if a.is_null() {
+        return Err(ErrorCode::ProtocolError);
     }
-    if a.dwVersion == 5 {
-        return get_result_v5(a, client);
+    // Read the version before constructing a Rust reference. Older Windows
+    // versions may allocate only the v1 prefix, shorter than windows-sys v5.
+    let version = a.cast::<u32>().read();
+    match version {
+        1..=3 => return get_result_base(&*a.cast::<AssertionV1>(), client, None),
+        4 => {
+            let transport = a
+                .cast::<u8>()
+                .add(std::mem::offset_of!(WEBAUTHN_ASSERTION, dwUsedTransport))
+                .cast::<u32>()
+                .read();
+            return get_result_base(&*a.cast::<AssertionV1>(), client, Some(transport));
+        }
+        5 => {
+            let v5 = &*a;
+            return get_result_base(&*a.cast::<AssertionV1>(), client, Some(v5.dwUsedTransport));
+        }
+        6.. => {}
+        _ => return Err(ErrorCode::UnsupportedPlatform),
     }
+    let a = &*a;
     // Read the v6 tail only when Windows reports the matching structure version.
     let extended = &*(a as *const WEBAUTHN_ASSERTION as *const AssertionV6);
     let native_client = copy_native(extended.pb_client_data_json, extended.cb_client_data_json)
@@ -697,26 +785,30 @@ unsafe fn get_result(a: &WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Value, Err
     Ok(native)
 }
 
-unsafe fn get_result_v5(a: &WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Value, ErrorCode> {
-    if a.dwUsedTransport & WEBAUTHN_CTAP_TRANSPORT_INTERNAL != 0 {
+unsafe fn get_result_base(
+    a: &AssertionV1,
+    client: &[u8],
+    used_transport: Option<u32>,
+) -> Result<Value, ErrorCode> {
+    if used_transport.is_some_and(|bits| bits & WEBAUTHN_CTAP_TRANSPORT_INTERNAL != 0) {
         return Err(ErrorCode::UnsupportedPlatform);
     }
-    let id = encode_base64url(&copy_native(a.Credential.pbId, a.Credential.cbId)?);
-    let auth = copy_native(a.pbAuthenticatorData, a.cbAuthenticatorData)?;
-    let signature = copy_native(a.pbSignature, a.cbSignature)?;
+    let id = encode_base64url(&copy_native(a.credential.pbId, a.credential.cbId)?);
+    let auth = copy_native(a.pb_authenticator_data, a.cb_authenticator_data)?;
+    let signature = copy_native(a.pb_signature, a.cb_signature)?;
     // A missing user handle is null in WebAuthn. A non-null, zero-length
     // Windows buffer represents an empty handle and must remain distinct.
-    let user_handle = if a.pbUserId.is_null() {
-        if a.cbUserId != 0 {
+    let user_handle = if a.pb_user_id.is_null() {
+        if a.cb_user_id != 0 {
             return Err(ErrorCode::ProtocolError);
         }
         Value::Null
-    } else if a.cbUserId > 64 {
+    } else if a.cb_user_id > 64 {
         return Err(ErrorCode::ProtocolError);
-    } else if a.cbUserId == 0 {
+    } else if a.cb_user_id == 0 {
         Value::String(String::new())
     } else {
-        Value::String(encode_base64url(&copy_native(a.pbUserId, a.cbUserId)?))
+        Value::String(encode_base64url(&copy_native(a.pb_user_id, a.cb_user_id)?))
     };
     let mut result = json!({ "id": id, "rawId": id, "type": "public-key",
         "authenticatorAttachment": null, "clientExtensionResults": {},
@@ -728,7 +820,7 @@ unsafe fn get_result_v5(a: &WEBAUTHN_ASSERTION, client: &[u8]) -> Result<Value, 
         | WEBAUTHN_CTAP_TRANSPORT_NFC
         | WEBAUTHN_CTAP_TRANSPORT_BLE
         | WEBAUTHN_CTAP_TRANSPORT_HYBRID;
-    if a.dwUsedTransport & external_transports != 0 {
+    if used_transport.is_some_and(|bits| bits & external_transports != 0) {
         result["authenticatorAttachment"] = json!("cross-platform");
     }
     Ok(result)
@@ -835,6 +927,16 @@ fn public_key_der(auth: &[u8]) -> Result<Vec<u8>, ErrorCode> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn api2_creation_ignores_only_optional_capabilities() {
+        assert_eq!(creation_compatibility(2, true, true), (2, false, false));
+        assert_eq!(creation_compatibility(2, false, true), (2, false, false));
+        assert_eq!(creation_compatibility(2, true, false), (2, false, false));
+        assert_eq!(creation_compatibility(3, true, true), (4, true, true));
+        assert_eq!(creation_compatibility(3, false, true), (4, false, true));
+        assert_eq!(creation_compatibility(9, false, false), (2, false, false));
+    }
+
     fn assertion_fixture(
         id: &mut [u8],
         auth: &mut [u8],
@@ -855,6 +957,221 @@ mod tests {
             dwUsedTransport: WEBAUTHN_CTAP_TRANSPORT_USB,
             ..Default::default()
         }
+    }
+
+    fn assertion_v1_fixture(id: &mut [u8], auth: &mut [u8], signature: &mut [u8]) -> AssertionV1 {
+        AssertionV1 {
+            dw_version: 1,
+            cb_authenticator_data: auth.len() as u32,
+            pb_authenticator_data: auth.as_mut_ptr(),
+            cb_signature: signature.len() as u32,
+            pb_signature: signature.as_mut_ptr(),
+            credential: WEBAUTHN_CREDENTIAL {
+                dwVersion: 1,
+                cbId: id.len() as u32,
+                pbId: id.as_mut_ptr(),
+                pwszCredentialType: WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
+            },
+            cb_user_id: 0,
+            pb_user_id: null_mut(),
+        }
+    }
+
+    #[test]
+    fn api2_assertion_v1_uses_only_its_prefix_and_preserves_user_handle() {
+        assert_eq!(
+            std::mem::size_of::<AssertionV1>(),
+            std::mem::offset_of!(WEBAUTHN_ASSERTION, Extensions)
+        );
+        let mut id = [1u8; 16];
+        let mut auth = [2u8; 37];
+        let mut signature = [3u8; 70];
+        let client = b"client-data";
+        let mut v1 = assertion_v1_fixture(&mut id, &mut auth, &mut signature);
+        let parse = |value: &AssertionV1| unsafe {
+            get_result((value as *const AssertionV1).cast(), client)
+        };
+        let result = parse(&v1).expect("v1 assertion");
+        assert_eq!(result["id"], encode_base64url(&id));
+        assert_eq!(result["rawId"], result["id"]);
+        assert_eq!(result["type"], "public-key");
+        assert!(result["authenticatorAttachment"].is_null());
+        assert_eq!(result["clientExtensionResults"], json!({}));
+        assert_eq!(
+            result["response"]["clientDataJSON"],
+            encode_base64url(client)
+        );
+        assert_eq!(
+            result["response"]["authenticatorData"],
+            encode_base64url(&auth)
+        );
+        assert_eq!(
+            result["response"]["signature"],
+            encode_base64url(&signature)
+        );
+        assert!(result["response"]["userHandle"].is_null());
+
+        let mut user = [4u8; 32];
+        v1.cb_user_id = user.len() as u32;
+        v1.pb_user_id = user.as_mut_ptr();
+        let result = parse(&v1).expect("v1 user handle");
+        assert_eq!(result["response"]["userHandle"], encode_base64url(&user));
+        v1.cb_user_id = 0;
+        let result = parse(&v1).expect("v1 empty user handle");
+        assert_eq!(result["response"]["userHandle"], "");
+    }
+
+    #[test]
+    fn api2_assertion_v1_rejects_invalid_native_buffers() {
+        let mut id = [1u8; 16];
+        let mut auth = [2u8; 37];
+        let mut signature = [3u8; 70];
+        let mut v1 = assertion_v1_fixture(&mut id, &mut auth, &mut signature);
+        let parse = |value: &AssertionV1| unsafe {
+            get_result((value as *const AssertionV1).cast(), b"client-data")
+        };
+        v1.pb_signature = null_mut();
+        assert!(matches!(parse(&v1), Err(ErrorCode::ProtocolError)));
+        v1.pb_signature = signature.as_mut_ptr();
+        v1.cb_user_id = 1;
+        assert!(matches!(parse(&v1), Err(ErrorCode::ProtocolError)));
+        v1.cb_user_id = 65;
+        v1.pb_user_id = id.as_mut_ptr();
+        assert!(matches!(parse(&v1), Err(ErrorCode::ProtocolError)));
+        v1.dw_version = 0;
+        assert!(matches!(parse(&v1), Err(ErrorCode::UnsupportedPlatform)));
+    }
+
+    #[test]
+    fn assertion_v4_reads_transport_only_after_version_check() {
+        #[repr(C)]
+        struct AssertionV4Test {
+            base: AssertionV1,
+            extensions: WEBAUTHN_EXTENSIONS,
+            cb_cred_large_blob: u32,
+            pb_cred_large_blob: *mut u8,
+            dw_cred_large_blob_status: u32,
+            p_hmac_secret: *mut WEBAUTHN_HMAC_SECRET_SALT,
+            used_transport: u32,
+        }
+        assert_eq!(
+            std::mem::offset_of!(AssertionV4Test, used_transport),
+            std::mem::offset_of!(WEBAUTHN_ASSERTION, dwUsedTransport)
+        );
+        let mut id = [1u8; 16];
+        let mut auth = [2u8; 37];
+        let mut signature = [3u8; 70];
+        let mut v4 = AssertionV4Test {
+            base: assertion_v1_fixture(&mut id, &mut auth, &mut signature),
+            extensions: WEBAUTHN_EXTENSIONS::default(),
+            cb_cred_large_blob: 0,
+            pb_cred_large_blob: null_mut(),
+            dw_cred_large_blob_status: 0,
+            p_hmac_secret: null_mut(),
+            used_transport: WEBAUTHN_CTAP_TRANSPORT_INTERNAL,
+        };
+        v4.base.dw_version = 4;
+        let parse = |value: &AssertionV4Test| unsafe {
+            get_result((value as *const AssertionV4Test).cast(), b"client-data")
+        };
+        assert!(matches!(parse(&v4), Err(ErrorCode::UnsupportedPlatform)));
+        v4.used_transport = WEBAUTHN_CTAP_TRANSPORT_USB;
+        let result = parse(&v4).expect("v4 USB assertion");
+        assert_eq!(result["authenticatorAttachment"], "cross-platform");
+    }
+
+    #[test]
+    fn api2_attestation_v3_uses_only_available_fields() {
+        #[repr(C)]
+        struct AttestationV3Test {
+            prefix: AttestationPrefix,
+            used_transport: u32,
+        }
+        #[repr(C)]
+        struct AttestationV4Test {
+            prefix: AttestationPrefix,
+            used_transport: u32,
+            b_ep_att: i32,
+            b_large_blob_supported: i32,
+            b_resident_key: i32,
+        }
+        assert_eq!(
+            std::mem::size_of::<AttestationPrefix>(),
+            std::mem::offset_of!(WEBAUTHN_CREDENTIAL_ATTESTATION, dwUsedTransport)
+        );
+        assert_eq!(
+            std::mem::offset_of!(AttestationV4Test, b_resident_key),
+            std::mem::offset_of!(WEBAUTHN_CREDENTIAL_ATTESTATION, bResidentKey)
+        );
+        let mut auth = vec![0u8; 55];
+        auth[32] = 0x40;
+        // Attested data with a synthetic ES256 public key.
+        auth.extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+        auth.extend_from_slice(&[7u8; 32]);
+        auth.extend_from_slice(&[0x22, 0x58, 0x20]);
+        auth.extend_from_slice(&[8u8; 32]);
+        let mut id = [1u8; 16];
+        let mut object = [0xa0u8];
+        let mut v3 = AttestationV3Test {
+            prefix: AttestationPrefix {
+                dw_version: 3,
+                pwsz_format_type: std::ptr::null(),
+                cb_authenticator_data: auth.len() as u32,
+                pb_authenticator_data: auth.as_mut_ptr(),
+                cb_attestation: 0,
+                pb_attestation: null_mut(),
+                dw_attestation_decode_type: 0,
+                pv_attestation_decode: null_mut(),
+                cb_attestation_object: object.len() as u32,
+                pb_attestation_object: object.as_mut_ptr(),
+                cb_credential_id: id.len() as u32,
+                pb_credential_id: id.as_mut_ptr(),
+                extensions: WEBAUTHN_EXTENSIONS::default(),
+            },
+            used_transport: WEBAUTHN_CTAP_TRANSPORT_USB,
+        };
+        let raw = (&v3 as *const AttestationV3Test).cast::<WEBAUTHN_CREDENTIAL_ATTESTATION>();
+        let result = unsafe { create_result(raw, b"client-data", false) }.expect("v3 attestation");
+        assert_eq!(result["id"], encode_base64url(&id));
+        assert_eq!(result["authenticatorAttachment"], "cross-platform");
+        assert_eq!(result["clientExtensionResults"], json!({}));
+        assert_eq!(
+            result["response"]["clientDataJSON"],
+            encode_base64url(b"client-data")
+        );
+        assert_eq!(
+            result["response"]["attestationObject"],
+            encode_base64url(&object)
+        );
+        assert_eq!(result["response"]["transports"], json!(["usb"]));
+        assert!(matches!(
+            unsafe { create_result(raw, b"client-data", true) },
+            Err(ErrorCode::UnsupportedPlatform)
+        ));
+        v3.used_transport = WEBAUTHN_CTAP_TRANSPORT_INTERNAL;
+        assert!(matches!(
+            unsafe { create_result(raw, b"client-data", false) },
+            Err(ErrorCode::UnsupportedPlatform)
+        ));
+        v3.used_transport = 0;
+        let result =
+            unsafe { create_result(raw, b"client-data", false) }.expect("unknown transport");
+        assert!(result["authenticatorAttachment"].is_null());
+
+        let v4 = AttestationV4Test {
+            prefix: AttestationPrefix {
+                dw_version: 4,
+                ..v3.prefix
+            },
+            used_transport: WEBAUTHN_CTAP_TRANSPORT_USB,
+            b_ep_att: 0,
+            b_large_blob_supported: 0,
+            b_resident_key: 1,
+        };
+        let raw = (&v4 as *const AttestationV4Test).cast::<WEBAUTHN_CREDENTIAL_ATTESTATION>();
+        let result =
+            unsafe { create_result(raw, b"client-data", true) }.expect("v4 resident key extension");
+        assert_eq!(result["clientExtensionResults"]["credProps"]["rk"], true);
     }
 
     #[test]
@@ -894,7 +1211,7 @@ mod tests {
         let mut auth = [2u8; 37];
         let mut signature = [3u8; 70];
         let mut assertion = assertion_fixture(&mut id, &mut auth, &mut signature);
-        assertion.dwVersion = 4;
+        assertion.dwVersion = 0;
         assert!(matches!(
             unsafe { get_result(&assertion, b"client-data") },
             Err(ErrorCode::UnsupportedPlatform)

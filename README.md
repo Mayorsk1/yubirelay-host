@@ -1,8 +1,12 @@
 # YubiRelay Host
 
-[Русский](README.ru.md) · Windows x64 · Rust · 0.1.8
+[Русский](README.ru.md) · Windows 10 x64 · Rust · 0.1.9-rc.1
 
 YubiRelay Host runs on the Windows computer that holds the physical YubiKey. The owner can see a registration or sign-in request, decline it or approve it in the host, and complete any Windows security prompts locally.
+
+**[Download the Windows 10 x64 preview](https://github.com/Mayorsk1/yubirelay-host/releases/tag/v0.1.9-rc.1)** · Choose the installer or extract the portable ZIP and run `YubiRelayHost.exe`. Both builds are unsigned.
+
+This preview adds compatibility with Windows WebAuthn API 2. Registration and sign-in with a physical YubiKey on Windows 10 with API 2 still need to be verified.
 
 ![Orbit in English, waiting for the extension at a demonstration address](docs/host.png)
 
@@ -22,6 +26,8 @@ cargo build --release --locked --bin yubirelay-host
 ```
 
 The executable is `target\release\yubirelay-host.exe`. The tests exercise local code and Windows APIs, including DPAPI under the current user account. They do not verify registration or sign-in on a live service.
+
+With `residentKey: "preferred"`, API 2 may create a credential that requires a username for sign-in. The host omits `credProps` when Windows cannot report it.
 
 To preview the interface with sample data and no relay connection, use a debug build.
 
